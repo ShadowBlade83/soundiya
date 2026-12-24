@@ -207,29 +207,101 @@ async fn fetch(
     url: &str,
     sender: &mpsc::Sender<io::Result<Bytes>>,
 ) -> Result<(), String> {
-    let mut retried = false;
-    let mut response = loop {
-        match tokio::time::timeout(STALL, http.get(url).send()).await {
-            Err(_) => return Err("audio download: no answer from the server".to_owned()),
-            // A kept-alive connection the server closed meanwhile fails at once; one more try
-            // opens a fresh one.
-            Ok(Err(_)) if !retried => retried = true,
-            Ok(result) => break result.map_err(|e| e.to_string())?,
+    const MAX_RETRIES: u32 = 4;
+    let mut sent_bytes: u64 = 0;
+    let mut attempt: u32 = 0;
+
+    'outer: loop {
+        if sender.is_closed() {
+            return Ok(());
         }
-    };
-    if !response.status().is_success() {
-        return Err(format!("audio download: HTTP {}", response.status()));
-    }
-    loop {
-        match tokio::time::timeout(STALL, response.chunk()).await {
-            Ok(Ok(Some(bytes))) => {
-                if sender.send(Ok(bytes)).await.is_err() {
-                    return Ok(());
-                }
+        let mut req = http.get(url);
+        if sent_bytes > 0 {
+            req = req.header("Range", format!("bytes={sent_bytes}-"));
+        }
+        let response = match tokio::time::timeout(STALL, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) if attempt < MAX_RETRIES => {
+                attempt += 1;
+                let backoff = Duration::from_millis(300 * (1u64 << (attempt - 1)));
+                log::warn!("audio connect retry {attempt}/{MAX_RETRIES} (offset {sent_bytes}): {e}");
+                tokio::time::sleep(backoff).await;
+                continue 'outer;
             }
-            Ok(Ok(None)) => return Ok(()),
             Ok(Err(e)) => return Err(format!("audio download: {e}")),
-            Err(_) => return Err("audio download stalled".into()),
+            Err(_) if attempt < MAX_RETRIES => {
+                attempt += 1;
+                let backoff = Duration::from_millis(300 * (1u64 << (attempt - 1)));
+                log::warn!("audio connect timeout retry {attempt}/{MAX_RETRIES} (offset {sent_bytes})");
+                tokio::time::sleep(backoff).await;
+                continue 'outer;
+            }
+            Err(_) => return Err("audio download: no answer from the server".to_owned()),
+        };
+
+        let status = response.status();
+        // 416 Range Not Satisfiable means we already have the entire object.
+        if sent_bytes > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(());
+        }
+        if !status.is_success() {
+            if (status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                && attempt < MAX_RETRIES
+            {
+                attempt += 1;
+                let backoff = Duration::from_millis(300 * (1u64 << (attempt - 1)));
+                log::warn!("audio HTTP {status} retry {attempt}/{MAX_RETRIES}");
+                tokio::time::sleep(backoff).await;
+                continue 'outer;
+            }
+            return Err(format!("audio download: HTTP {status}"));
+        }
+
+        // If the server ignored Range and returned 200 OK, skip bytes we already delivered.
+        let mut to_skip: u64 = if sent_bytes > 0 && status == reqwest::StatusCode::OK {
+            sent_bytes
+        } else {
+            0
+        };
+
+        let mut response = response;
+        loop {
+            match tokio::time::timeout(STALL, response.chunk()).await {
+                Ok(Ok(Some(mut bytes))) => {
+                    if to_skip > 0 {
+                        if (bytes.len() as u64) <= to_skip {
+                            to_skip -= bytes.len() as u64;
+                            continue;
+                        }
+                        bytes = bytes.slice(to_skip as usize..);
+                        to_skip = 0;
+                    }
+                    let n = bytes.len() as u64;
+                    if sender.send(Ok(bytes)).await.is_err() {
+                        return Ok(());
+                    }
+                    sent_bytes += n;
+                    // Successful progress resets retry budget so long streams survive multiple blips.
+                    attempt = 0;
+                }
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(e)) if attempt < MAX_RETRIES => {
+                    attempt += 1;
+                    let backoff = Duration::from_millis(300 * (1u64 << (attempt - 1)));
+                    log::warn!("audio chunk retry {attempt}/{MAX_RETRIES} (offset {sent_bytes}): {e}");
+                    tokio::time::sleep(backoff).await;
+                    continue 'outer;
+                }
+                Ok(Err(e)) => return Err(format!("audio download: {e}")),
+                Err(_) if attempt < MAX_RETRIES => {
+                    attempt += 1;
+                    let backoff = Duration::from_millis(300 * (1u64 << (attempt - 1)));
+                    log::warn!("audio stall retry {attempt}/{MAX_RETRIES} (offset {sent_bytes})");
+                    tokio::time::sleep(backoff).await;
+                    continue 'outer;
+                }
+                Err(_) => return Err("audio download stalled".into()),
+            }
         }
     }
 }
@@ -239,12 +311,26 @@ async fn fetch_hls(
     url: &str,
     sender: &mpsc::Sender<io::Result<Bytes>>,
 ) -> Result<(), String> {
-    let playlist = tokio::time::timeout(STALL, async {
-        http.get(url).send().await?.text().await
-    })
-    .await
-    .map_err(|_| "audio playlist: no answer from the server".to_owned())?
-    .map_err(|e| e.to_string())?;
+    let mut playlist = None;
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        match tokio::time::timeout(STALL, async {
+            http.get(url).send().await?.error_for_status()?.text().await
+        })
+        .await
+        {
+            Ok(Ok(text)) => {
+                playlist = Some(text);
+                break;
+            }
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "audio playlist: no answer from the server".to_owned(),
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(300 * (1u64 << attempt))).await;
+        }
+    }
+    let playlist = playlist.ok_or(last_err)?;
     let base = &url[..url.rfind('/').map_or(0, |i| i + 1)];
     let (init, segments) = playlist_parts(&playlist, base);
     // The init segment comes first so the decoder sees one continuous fMP4 stream.
